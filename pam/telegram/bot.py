@@ -55,16 +55,20 @@ def build_telegram_application(settings: TelegramSettings) -> TelegramApplicatio
     membership = MembershipStore(settings.telegram_membership_path)
     membership.initialize()
     adapter = TelegramAdapter(membership)
-    admin = TelegramAdmin(settings.telegram_admin_user_id)
+    admin = TelegramAdmin(settings.telegram_admin_user_id, membership)
     application = (
         ApplicationBuilder()
         .token(settings.telegram_bot_token.get_secret_value())
         .build()
     )
 
+    async def start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+        if not await admin.claim_if_invitation(update, context):
+            await adapter.start(update, context)
+
     messages = filters.UpdateType.MESSAGE
     application.add_handler(CommandHandler("admin", admin.open_menu, filters=messages))
-    application.add_handler(CommandHandler("start", adapter.start, filters=messages))
+    application.add_handler(CommandHandler("start", start, filters=messages))
     application.add_handler(CommandHandler("help", adapter.help, filters=messages))
     application.add_handler(
         CallbackQueryHandler(admin.select, pattern=ADMIN_CALLBACK_PATTERN)

@@ -26,9 +26,24 @@ It runs independently of the model provider, Google integrations, and memory.
    configured admin regardless of membership. On a new database, `/help`
    returns `Access denied.` because membership starts empty.
 
-An existing `PAM_TELEGRAM_ALLOWED_USER_IDS` setting grants no membership. Keep the database in a private directory.
-It is ordinary SQLite and contains numeric Telegram IDs, and membership status. Use one poller per bot token and press `Ctrl+C` when you finish
+An existing `PAM_TELEGRAM_ALLOWED_USER_IDS` setting grants no membership. Stage 2
+introduced the database and read checks. Keep the database in a private directory.
+It is ordinary SQLite and contains numeric Telegram IDs, membership status, and
+invite records. Use one poller per bot token and press `Ctrl+C` when you finish
 a local test.
+
+## Invite someone from Telegram
+
+1. In `/admin`, tap **Create invite** and share the generated link with the intended
+   recipient. The link expires in 24 hours. The first account to open it and tap
+   **Start** claims it and waits for your decision.
+2. In your private bot chat, confirm the applicant’s numeric Telegram ID before
+   tapping **Approve** or **Deny**. A forwarded link can be claimed by someone
+   else. Approval is the step that grants access, and it must happen before the
+   link expires.
+3. After approval, the member can send `/help` and `/start`. If the member is told
+   that the approval request could not be delivered, they can reopen the same
+   link from the account that first claimed it.
 
 ## Run the local Telegram tests
 
@@ -36,4 +51,4 @@ a local test.
 .\.venv\Scripts\python.exe -m pytest -q pam/tests/test_telegram.py
 ```
 
-Tests use temporary databases and simulated Telegram updates.
+Tests cover invites, approvals, and denials with simulated updates.

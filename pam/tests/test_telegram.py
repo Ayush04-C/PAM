@@ -2,13 +2,14 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
 import sqlite3
 import subprocess
 import sys
 from contextlib import closing
-from urllib.parse import urlsplit
+from urllib.parse import parse_qs, urlsplit
 
 import httpx
 import pytest
@@ -24,6 +25,7 @@ from pam.telegram.adapter import (
     HELP_MESSAGE,
     START_MESSAGE,
 )
+from pam.telegram.membership import MembershipStore
 
 
 @pytest.fixture
@@ -76,7 +78,8 @@ def telegram_settings(tmp_path):
 def save_membership(path, user_id, active):
     with closing(sqlite3.connect(path)) as database, database:
         database.execute(
-            "INSERT OR REPLACE INTO telegram_members VALUES (?, ?)",
+            "INSERT OR REPLACE INTO telegram_members (telegram_user_id, active) "
+            "VALUES (?, ?)",
             (user_id, active),
         )
 
@@ -431,3 +434,249 @@ def test_invalid_telegram_token_exits_without_echoing_the_secret(
     with pytest.raises(SystemExit, match="was rejected") as error:
         bot.main()
     assert token not in str(error.value)
+
+
+async def create_invite_via_menu(application, requests):
+    await application.process_update(admin_update(application))
+    keyboard = requests[-1][1]["reply_markup"]["inline_keyboard"]
+    [button] = [row[0] for row in keyboard if row[0]["text"] == "Create invite"]
+    await application.process_update(
+        admin_update(application, callback=button["callback_data"])
+    )
+    endpoint, invite_message = requests[-1]
+    assert endpoint == "editMessageText"
+    link = urlsplit(invite_message["text"].splitlines()[-1])
+    assert (link.scheme, link.netloc, link.path) == ("https", "t.me", "/pam_bot")
+    assert invite_message["link_preview_options"]["is_disabled"] is True
+    return parse_qs(link.query)["start"][0]
+
+
+async def claim_invite_via_start(application, payload, user_id):
+    await application.process_update(
+        admin_update(
+            application, user_id=user_id, chat_id=user_id, text=f"/start {payload}"
+        )
+    )
+
+
+def decision_buttons(requests):
+    endpoint, prompt = requests[-2]
+    assert endpoint == "sendMessage"
+    assert prompt["chat_id"] == 7
+    assert prompt["protect_content"] is True
+    return {
+        button["text"]: button["callback_data"]
+        for button in prompt["reply_markup"]["inline_keyboard"][0]
+    }
+
+
+@pytest.mark.parametrize("choice", ["Approve", "Deny"])
+async def test_admin_invite_and_decision_survive_a_restart(
+    telegram_requests, telegram_settings, choice
+) -> None:
+    first = bot.build_telegram_application(telegram_settings)
+    async with first:
+        payload = await create_invite_via_menu(first, telegram_requests)
+        await claim_invite_via_start(first, payload, user_id=8)
+        assert (
+            telegram_requests[-2][1]["text"]
+            == "Bot access request from Telegram user ID 8."
+        )
+        buttons = decision_buttons(telegram_requests)
+        assert (
+            telegram_requests[-1][1]["text"]
+            == "Your request is pending admin approval."
+        )
+
+        before_retry = len(telegram_requests)
+        await claim_invite_via_start(first, payload, user_id=8)
+        assert len(telegram_requests) == before_retry + 1
+        await claim_invite_via_start(first, payload, user_id=9)
+        assert "already used" in telegram_requests[-1][1]["text"]
+        await first.process_update(
+            admin_update(first, user_id=8, chat_id=8, text="/help")
+        )
+        assert telegram_requests[-1][1]["text"] == ACCESS_DENIED_MESSAGE
+
+    with closing(
+        sqlite3.connect(telegram_settings.telegram_membership_path)
+    ) as database:
+        rows = database.execute("SELECT * FROM telegram_invites").fetchall()
+    assert len(rows) == 1
+    assert len(rows[0][1]) == 32
+    assert (
+        payload.removeprefix("invite_").encode()
+        not in telegram_settings.telegram_membership_path.read_bytes()
+    )
+
+    second = bot.build_telegram_application(telegram_settings)
+    async with second:
+        await second.process_update(admin_update(second, callback=buttons[choice]))
+        assert telegram_requests[-2][1]["chat_id"] == 8
+        result = "approved" if choice == "Approve" else "denied"
+        assert (
+            telegram_requests[-1][1]["text"]
+            == f"Access {result} for Telegram user ID 8."
+        )
+        other = "Deny" if choice == "Approve" else "Approve"
+        await second.process_update(admin_update(second, callback=buttons[other]))
+        assert telegram_requests[-1][0] == "answerCallbackQuery"
+        assert "already handled" in telegram_requests[-1][1]["text"]
+
+    third = bot.build_telegram_application(telegram_settings)
+    async with third:
+        await third.process_update(
+            admin_update(third, user_id=8, chat_id=8, text="/help")
+        )
+        assert telegram_requests[-1][1]["text"] == (
+            HELP_MESSAGE if choice == "Approve" else ACCESS_DENIED_MESSAGE
+        )
+        await third.process_update(
+            admin_update(third, user_id=9, chat_id=9, text="/help")
+        )
+        assert telegram_requests[-1][1]["text"] == ACCESS_DENIED_MESSAGE
+
+
+async def test_invites_reject_out_of_scope_actions(
+    telegram_requests, telegram_settings
+) -> None:
+    application = bot.build_telegram_application(telegram_settings)
+    async with application:
+        await application.process_update(
+            admin_update(application, user_id=8, chat_id=8, callback="pam_admin:invite")
+        )
+        assert telegram_requests[-1][1]["text"] == ACCESS_DENIED_MESSAGE
+        payload = await create_invite_via_menu(application, telegram_requests)
+        await application.process_update(
+            admin_update(
+                application,
+                user_id=9,
+                chat_id=-10,
+                chat_type="group",
+                text=f"/start {payload}",
+            )
+        )
+        assert telegram_requests[-1][1]["text"] == ACCESS_DENIED_MESSAGE
+        await claim_invite_via_start(application, payload + " !", user_id=9)
+        assert "invalid" in telegram_requests[-1][1]["text"]
+        await claim_invite_via_start(application, payload, user_id=8)
+        buttons = decision_buttons(telegram_requests)
+        for sender, chat, chat_type in [(8, 8, "private"), (7, -10, "group")]:
+            await application.process_update(
+                admin_update(
+                    application,
+                    user_id=sender,
+                    chat_id=chat,
+                    chat_type=chat_type,
+                    callback=buttons["Approve"],
+                )
+            )
+            assert telegram_requests[-1][1]["text"] == ACCESS_DENIED_MESSAGE
+        await application.process_update(
+            admin_update(application, user_id=8, chat_id=8, text="/help")
+        )
+        assert telegram_requests[-1][1]["text"] == ACCESS_DENIED_MESSAGE
+
+
+async def test_invite_expires_for_both_claim_and_approval(
+    telegram_requests, telegram_settings, monkeypatch
+) -> None:
+    monkeypatch.setattr("pam.telegram.membership.time", lambda: 100)
+    application = bot.build_telegram_application(telegram_settings)
+    async with application:
+        still_unused = await create_invite_via_menu(application, telegram_requests)
+        to_claim = await create_invite_via_menu(application, telegram_requests)
+        await claim_invite_via_start(application, to_claim, user_id=8)
+        buttons = decision_buttons(telegram_requests)
+        monkeypatch.setattr("pam.telegram.membership.time", lambda: 100 + 24 * 60 * 60)
+        await claim_invite_via_start(application, still_unused, user_id=9)
+        assert "expired" in telegram_requests[-1][1]["text"]
+        await application.process_update(
+            admin_update(application, callback=buttons["Approve"])
+        )
+        assert "expired" in telegram_requests[-1][1]["text"]
+        await application.process_update(
+            admin_update(application, user_id=8, chat_id=8, text="/help")
+        )
+        assert telegram_requests[-1][1]["text"] == ACCESS_DENIED_MESSAGE
+
+
+async def test_concurrent_claims_and_decisions_have_one_winner(tmp_path) -> None:
+    store = MembershipStore(tmp_path / "members.sqlite3")
+    store.initialize()
+    token = store.create_invite()
+    accounts = (8, 9, 10)
+    claims = await asyncio.gather(
+        *(
+            asyncio.to_thread(store.claim_invite, token, candidate)
+            for candidate in accounts
+        )
+    )
+    [(applicant, claim)] = [
+        (candidate, claim)
+        for candidate, claim in zip(accounts, claims, strict=True)
+        if claim is not None
+    ]
+    assert all(not store.is_active(candidate) for candidate in accounts)
+    decisions = await asyncio.gather(
+        asyncio.to_thread(store.decide_invite, claim.invite_id, "approved"),
+        asyncio.to_thread(store.decide_invite, claim.invite_id, "denied"),
+    )
+    assert decisions.count(None) == 1 and applicant in decisions
+    assert not any(
+        store.is_active(candidate) for candidate in accounts if candidate != applicant
+    )
+    assert store.is_active(applicant) == (decisions[0] == applicant)
+
+
+async def test_failed_admin_notification_can_be_retried_only_by_claimant(
+    telegram_requests, telegram_settings, monkeypatch
+) -> None:
+    original_request = HTTPXRequest.do_request
+    failed_once = False
+
+    async def fail_first_notification(self, url, method, request_data=None, **kwargs):
+        nonlocal failed_once
+        if (
+            not failed_once
+            and url.endswith("/sendMessage")
+            and request_data.parameters["text"].startswith("Bot access request")
+        ):
+            failed_once = True
+            return 403, b'{"ok": false, "error_code": 403, "description": "Forbidden"}'
+        return await original_request(self, url, method, request_data, **kwargs)
+
+    monkeypatch.setattr(HTTPXRequest, "do_request", fail_first_notification)
+    application = bot.build_telegram_application(telegram_settings)
+    async with application:
+        payload = await create_invite_via_menu(application, telegram_requests)
+        await claim_invite_via_start(application, payload, user_id=8)
+        assert "retry delivery" in telegram_requests[-1][1]["text"]
+        await claim_invite_via_start(application, payload, user_id=9)
+        assert "already used" in telegram_requests[-1][1]["text"]
+        await claim_invite_via_start(application, payload, user_id=8)
+        assert "Approve" in decision_buttons(telegram_requests)
+        assert (
+            telegram_requests[-1][1]["text"]
+            == "Your request is pending admin approval."
+        )
+
+
+def test_membership_write_failure_rolls_back_approval(tmp_path) -> None:
+    path = tmp_path / "members.sqlite3"
+    store = MembershipStore(path)
+    store.initialize()
+    claim = store.claim_invite(store.create_invite(), 8)
+    assert claim is not None
+    with closing(sqlite3.connect(path)) as database, database:
+        database.execute(
+            """CREATE TRIGGER reject_membership BEFORE INSERT ON telegram_members
+               BEGIN SELECT RAISE(ABORT, 'test write failure'); END"""
+        )
+    with pytest.raises(sqlite3.IntegrityError, match="test write failure"):
+        store.decide_invite(claim.invite_id, "approved")
+    assert not store.is_active(8)
+    with closing(sqlite3.connect(path)) as database, database:
+        database.execute("DROP TRIGGER reject_membership")
+    assert store.decide_invite(claim.invite_id, "approved") == 8
+    assert store.is_active(8)
