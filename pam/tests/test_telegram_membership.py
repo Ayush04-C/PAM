@@ -75,3 +75,51 @@ def test_membership_write_failure_rolls_back_approval(tmp_path) -> None:
         database.execute("DROP TRIGGER reject_membership")
     assert store.decide_invite(claim.invite_id, "approved") == 8
     assert store.is_active(8)
+
+
+async def test_stage4_cancel_and_approval_cannot_both_succeed(tmp_path) -> None:
+    store = MembershipStore(tmp_path / "members.sqlite3")
+    store.initialize()
+    claim = store.claim_invite(store.create_invite(), 8)
+    assert claim is not None
+    canceled, approved = await asyncio.gather(
+        asyncio.to_thread(store.cancel_invite, claim.invite_id),
+        asyncio.to_thread(store.decide_invite, claim.invite_id, "approved"),
+    )
+    assert canceled == (approved is None)
+    assert store.is_active(8) == (approved == 8)
+    assert store.get_invite(claim.invite_id) is None
+
+
+def test_stage4_migrates_existing_memberships_and_invites(tmp_path) -> None:
+    from hashlib import sha256
+
+    path = tmp_path / "members.sqlite3"
+    token = "existing-invite-token"
+    with closing(sqlite3.connect(path)) as database, database:
+        database.executescript(
+            """CREATE TABLE telegram_members (
+                telegram_user_id INTEGER PRIMARY KEY, active INTEGER NOT NULL
+            );
+            CREATE TABLE telegram_invites (
+                id INTEGER PRIMARY KEY AUTOINCREMENT, token_hash BLOB NOT NULL UNIQUE,
+                expires_at INTEGER NOT NULL, applicant_id INTEGER,
+                decision TEXT CHECK (decision IN ('approved', 'denied')),
+                admin_notified INTEGER NOT NULL DEFAULT 0
+            );
+            INSERT INTO telegram_members VALUES (8, 1);"""
+        )
+        database.execute(
+            "INSERT INTO telegram_invites (token_hash, expires_at) VALUES (?, ?)",
+            (sha256(token.encode()).digest(), 4_000_000_000),
+        )
+    store = MembershipStore(path)
+    store.initialize()
+    store.initialize()
+    [member] = store.list_members(0, 8)
+    assert member.user_id == 8 and store.is_active(8)
+    assert store.claim_invite(token, 9) is not None
+    assert store.cancel_invite(1)
+    assert store.revoke_member(member.user_id, member.generation)
+    assert store.list_members(0, 8) == []
+    assert store.list_invites(0, 8) == []

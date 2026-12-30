@@ -20,12 +20,25 @@ class InviteClaim:
     needs_notification: bool
 
 
+@dataclass(frozen=True)
+class MemberSummary:
+    user_id: int
+    generation: int
+
+
+@dataclass(frozen=True)
+class InviteSummary:
+    invite_id: int
+    expires_at: int
+    applicant_id: int | None
+
+
 class MembershipStore:
     def __init__(self, path: Path) -> None:
         self._uri = path.resolve().as_uri()
 
     def initialize(self) -> None:
-        """Create the membership and invite tables when missing."""
+        """Initialize or upgrade the local database in one transaction."""
         with (
             closing(sqlite3.connect(self._uri, uri=True, timeout=1.0)) as database,
             database,
@@ -34,7 +47,8 @@ class MembershipStore:
             database.execute(
                 """CREATE TABLE IF NOT EXISTS telegram_members (
                     telegram_user_id INTEGER PRIMARY KEY CHECK (telegram_user_id > 0),
-                    active INTEGER NOT NULL CHECK (active IN (0, 1))
+                    active INTEGER NOT NULL CHECK (active IN (0, 1)),
+                    generation INTEGER NOT NULL DEFAULT 1
                 )"""
             )
             database.execute(
@@ -45,9 +59,25 @@ class MembershipStore:
                     applicant_id INTEGER CHECK (applicant_id > 0),
                     decision TEXT CHECK (decision IN ('approved', 'denied')),
                     admin_notified INTEGER NOT NULL DEFAULT 0
-                        CHECK (admin_notified IN (0, 1))
+                        CHECK (admin_notified IN (0, 1)),
+                    canceled_at INTEGER
                 )"""
             )
+            if "generation" not in {
+                row[1]
+                for row in database.execute("PRAGMA table_info(telegram_members)")
+            }:
+                database.execute(
+                    "ALTER TABLE telegram_members "
+                    "ADD COLUMN generation INTEGER NOT NULL DEFAULT 1"
+                )
+            if "canceled_at" not in {
+                row[1]
+                for row in database.execute("PRAGMA table_info(telegram_invites)")
+            }:
+                database.execute(
+                    "ALTER TABLE telegram_invites ADD COLUMN canceled_at INTEGER"
+                )
 
     def is_active(self, user_id: int) -> bool:
         """Read current membership and deny access if it cannot be verified."""
@@ -87,7 +117,7 @@ class MembershipStore:
             row = database.execute(
                 """SELECT id, applicant_id, admin_notified FROM telegram_invites
                    WHERE token_hash = ? AND expires_at > ?
-                       AND decision IS NULL""",
+                       AND decision IS NULL AND canceled_at IS NULL""",
                 (digest, now),
             ).fetchone()
             if row is None:
@@ -119,7 +149,7 @@ class MembershipStore:
                 """SELECT applicant_id FROM telegram_invites
                    WHERE id = ? AND applicant_id IS NOT NULL
                        AND expires_at > ? AND decision IS NULL
-                      """,
+                       AND canceled_at IS NULL""",
                 (invite_id, int(time())),
             ).fetchone()
             if row is None:
@@ -133,10 +163,71 @@ class MembershipStore:
                 database.execute(
                     """INSERT INTO telegram_members (telegram_user_id, active)
                        VALUES (?, 1)
-                       ON CONFLICT (telegram_user_id) DO UPDATE SET active = 1""",
+                       ON CONFLICT (telegram_user_id) DO UPDATE
+                       SET active = 1, generation = generation + 1
+                       WHERE active = 0""",
                     (applicant_id,),
                 )
             return int(applicant_id)
+
+    def list_members(self, offset: int, limit: int) -> list[MemberSummary]:
+        with closing(self._connect_for_read()) as database:
+            rows = database.execute(
+                """SELECT telegram_user_id, generation FROM telegram_members
+                   WHERE active = 1 ORDER BY telegram_user_id LIMIT ? OFFSET ?""",
+                (limit, offset),
+            )
+            return [MemberSummary(*row) for row in rows]
+
+    def list_invites(self, offset: int, limit: int) -> list[InviteSummary]:
+        with closing(self._connect_for_read()) as database:
+            rows = database.execute(
+                """SELECT id, expires_at, applicant_id FROM telegram_invites
+                   WHERE expires_at > ? AND decision IS NULL AND canceled_at IS NULL
+                   ORDER BY id DESC LIMIT ? OFFSET ?""",
+                (int(time()), limit, offset),
+            )
+            return [InviteSummary(*row) for row in rows]
+
+    def get_invite(self, invite_id: int) -> InviteSummary | None:
+        with closing(self._connect_for_read()) as database:
+            row = database.execute(
+                """SELECT id, expires_at, applicant_id FROM telegram_invites
+                   WHERE id = ? AND expires_at > ?
+                       AND decision IS NULL AND canceled_at IS NULL""",
+                (invite_id, int(time())),
+            ).fetchone()
+            return InviteSummary(*row) if row is not None else None
+
+    def cancel_invite(self, invite_id: int) -> bool:
+        with closing(self._connect_for_write()) as database, database:
+            database.execute("BEGIN IMMEDIATE")
+            now = int(time())
+            update = database.execute(
+                """UPDATE telegram_invites SET canceled_at = ?
+                   WHERE id = ? AND expires_at > ?
+                       AND decision IS NULL AND canceled_at IS NULL""",
+                (now, invite_id, now),
+            )
+            return update.rowcount == 1
+
+    def revoke_member(self, user_id: int, generation: int) -> bool:
+        """Revoke the selected membership and invalidate its pending invites."""
+        with closing(self._connect_for_write()) as database, database:
+            database.execute("BEGIN IMMEDIATE")
+            update = database.execute(
+                """UPDATE telegram_members SET active = 0
+                   WHERE telegram_user_id = ? AND active = 1 AND generation = ?""",
+                (user_id, generation),
+            )
+            if update.rowcount != 1:
+                return False
+            database.execute(
+                """UPDATE telegram_invites SET canceled_at = ? WHERE applicant_id = ?
+                   AND decision IS NULL AND canceled_at IS NULL""",
+                (int(time()), user_id),
+            )
+            return True
 
     def _connect_for_read(self) -> sqlite3.Connection:
         return sqlite3.connect(f"{self._uri}?mode=ro", uri=True, timeout=1.0)
