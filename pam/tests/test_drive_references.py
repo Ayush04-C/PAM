@@ -9,7 +9,6 @@ from pam.conversation.file_context import FileReferences, google_file_ids, selec
 from pam.conversation.models import ModelDecision
 from pam.conversation.store import InMemoryConversationStore, SessionOwnerMismatch
 from pam.memory.models import MemoryOwnerId
-from pam.telegram.adapter import TelegramAdapter
 from pam.tests.test_drive_metadata import harness as metadata_harness  # noqa: F401
 from pam.tests.test_drive_routing import (
     CONSENT,
@@ -19,7 +18,6 @@ from pam.tests.test_drive_routing import (
     call,
     harness,  # noqa: F401
 )
-from pam.tests.test_telegram import replies_for
 
 NOW = datetime(2026, 10, 18, tzinfo=UTC)
 BOUNDARY = CONSENT.authorize_transfer(OWNER, CONSENT.model_destination, "metadata")
@@ -307,10 +305,8 @@ async def test_no_tool_drive_eligible_turn_also_keeps_memory_boundary(request):
 
 
 @pytest.mark.asyncio
-async def test_telegram_uses_shared_followups_and_authorizes_before_any_calls(request):
+async def test_clearing_the_session_invalidates_shared_followups(request):
     h = request.getfixturevalue("harness")
-    owner = MemoryOwnerId("telegram:7")
-    h.consent = replace(CONSENT, owner=owner)
     service, provider = h.build(
         [
             call("drive_search_files"),
@@ -319,19 +315,13 @@ async def test_telegram_uses_shared_followups_and_authorizes_before_any_calls(re
             ModelDecision(text="Metadata"),
         ]
     )
-    adapter = TelegramAdapter(service, (7,), capability_help=service.capability_help)
-    assert "Drive metadata" in (await replies_for(adapter, text="/help"))[0]
-    await replies_for(adapter, user_id=8)
-    await replies_for(adapter, chat_type="group")
-    assert provider.turns == [] and h.drive.discoveries == 0
-    assert (
-        "Verified Drive choices"
-        in (await replies_for(adapter, text="Find PAM TEST"))[0]
+    assert "Verified Drive choices" in await service.respond(
+        "Find PAM TEST", memory_owner=OWNER
     )
-    assert "Metadata" in (await replies_for(adapter, text="Show that file"))[0]
+    assert "Metadata" in await service.respond("Show that file", memory_owner=OWNER)
     assert len(h.drive.calls) == 2
-    await replies_for(adapter, text="/new")
-    assert "expired" in (await replies_for(adapter, text="Show that file"))[0]
+    await service.clear("default")
+    assert "expired" in await service.respond("Show that file", memory_owner=OWNER)
     assert h.memory.queries == h.memory.ingested == []
 
 

@@ -1,285 +1,29 @@
-"""Offline tests for PAM's thin, private, text-only Telegram transport."""
+"""Offline tests for Telegram administration and model-free membership."""
 
 from __future__ import annotations
 
 import json
-from datetime import datetime
-from unittest.mock import Mock
+import logging
+import sqlite3
+import subprocess
+import sys
+from contextlib import closing
 from urllib.parse import urlsplit
 
 import httpx
 import pytest
+from pydantic import SecretStr
 from telegram import Update
 from telegram.request import HTTPXRequest
 
-from pam.application import AvailabilityService, FakeCalendarReader
-from pam.config import Settings
-from pam.conversation.mcp_client import local_client_from_server
-from pam.conversation.models import ModelDecision, ToolCall
-from pam.conversation.provider import ScriptedModelProvider
-from pam.conversation.service import ConversationService
-from pam.domain import DISPLAY_TIMEZONE, CalendarEvent
-from pam.mcp.calendar import create_calendar_mcp_server
+from pam.config import TelegramSettings
 from pam.telegram import bot
 from pam.telegram.adapter import (
     ACCESS_DENIED_MESSAGE,
+    COMMANDS_ONLY_MESSAGE,
     HELP_MESSAGE,
-    MAX_INCOMING_TEXT_LENGTH,
-    MAX_OUTGOING_TEXT_LENGTH,
-    PRIVATE_CHAT_MESSAGE,
-    SERVICE_FAILURE_MESSAGE,
     START_MESSAGE,
-    TEXT_ONLY_MESSAGE,
-    TOO_LONG_MESSAGE,
-    TelegramAdapter,
-    split_telegram_text,
 )
-
-
-class RecordingConversation:
-    def __init__(self, response: str = "You are free.") -> None:
-        self.response = response
-        self.messages: list[str] = []
-        self.session_ids: list[str] = []
-        self.cleared_session_ids: list[str] = []
-        self.fail = False
-
-    async def respond(
-        self, user_message: str, *, session_id: str, memory_owner: object
-    ) -> str:
-        del memory_owner
-        self.messages.append(user_message)
-        self.session_ids.append(session_id)
-        if self.fail:
-            raise RuntimeError("TELEGRAM_TOKEN_DO_NOT_LEAK")
-        return self.response
-
-    async def clear(self, session_id: str) -> None:
-        self.cleared_session_ids.append(session_id)
-
-
-async def replies_for(
-    adapter: TelegramAdapter,
-    *,
-    user_id: int | None = 7,
-    chat_type: str | None = "private",
-    text: str | None = "Hello",
-) -> list[str]:
-    replies: list[str] = []
-
-    async def reply(message: str) -> None:
-        replies.append(message)
-
-    await adapter.handle_text(
-        user_id=user_id, chat_type=chat_type, text=text, reply=reply
-    )
-    return replies
-
-
-@pytest.mark.asyncio
-async def test_start_and_help_are_static_and_do_not_call_conversation() -> None:
-    conversation = RecordingConversation()
-    adapter = TelegramAdapter(conversation, (7,))
-
-    assert await replies_for(adapter, text="/start") == [START_MESSAGE]
-    assert await replies_for(adapter, text="/help") == [HELP_MESSAGE]
-    assert conversation.messages == []
-
-
-@pytest.mark.asyncio
-async def test_new_clears_only_authorized_private_session_without_model_call() -> None:
-    conversation = RecordingConversation()
-    adapter = TelegramAdapter(conversation, (7,))
-
-    assert await replies_for(adapter, text="/new") == ["Started a new conversation."]
-    assert conversation.cleared_session_ids == ["telegram:7"]
-    assert conversation.messages == []
-    assert await replies_for(adapter, user_id=8, text="/new") == [ACCESS_DENIED_MESSAGE]
-    assert conversation.cleared_session_ids == ["telegram:7"]
-
-
-@pytest.mark.asyncio
-async def test_authorized_private_text_preserves_exact_input_and_response() -> None:
-    conversation = RecordingConversation("Your availability is clear.")
-    adapter = TelegramAdapter(conversation, (7,))
-
-    assert await replies_for(adapter, text=" How busy am I today? ") == [
-        "Your availability is clear."
-    ]
-    assert conversation.messages == [" How busy am I today? "]
-    assert conversation.session_ids == ["telegram:7"]
-
-
-@pytest.mark.asyncio
-async def test_unauthorized_group_and_missing_sender_cannot_invoke_conversation() -> (
-    None
-):
-    conversation = RecordingConversation()
-    adapter = TelegramAdapter(conversation, (7,))
-
-    assert await replies_for(adapter, user_id=8) == [ACCESS_DENIED_MESSAGE]
-    assert await replies_for(adapter, chat_type="group") == [PRIVATE_CHAT_MESSAGE]
-    assert await replies_for(adapter, user_id=None) == [ACCESS_DENIED_MESSAGE]
-    assert conversation.messages == []
-
-
-@pytest.mark.asyncio
-async def test_missing_text_unsupported_and_overlong_input_are_safe() -> None:
-    conversation = RecordingConversation()
-    adapter = TelegramAdapter(conversation, (7,))
-    replies: list[str] = []
-
-    async def reply(message: str) -> None:
-        replies.append(message)
-
-    assert await replies_for(adapter, text=None) == [TEXT_ONLY_MESSAGE]
-    await adapter.handle_unsupported(
-        user_id=7,
-        chat_type="private",
-        reply=reply,
-    )
-    assert replies == [TEXT_ONLY_MESSAGE]
-    assert await replies_for(adapter, text="x" * (MAX_INCOMING_TEXT_LENGTH + 1)) == [
-        TOO_LONG_MESSAGE
-    ]
-    assert conversation.messages == []
-
-
-@pytest.mark.asyncio
-async def test_service_failure_does_not_leak_token_or_private_data() -> None:
-    conversation = RecordingConversation()
-    conversation.fail = True
-    adapter = TelegramAdapter(conversation, (7,))
-
-    replies = await replies_for(adapter)
-
-    assert replies == [SERVICE_FAILURE_MESSAGE]
-    assert "TELEGRAM_TOKEN_DO_NOT_LEAK" not in " ".join(replies)
-
-
-def test_long_plain_text_is_split_at_safe_boundaries() -> None:
-    text = ("word " * 1_000).strip()
-    chunks = split_telegram_text(text)
-
-    assert len(chunks) > 1
-    assert all(len(chunk) <= MAX_OUTGOING_TEXT_LENGTH for chunk in chunks)
-    assert " ".join(chunks) == text
-
-
-def test_telegram_enabled_requires_numeric_allowlist_and_token() -> None:
-    with pytest.raises(ValueError, match="TELEGRAM_BOT_TOKEN"):
-        Settings(_env_file=None, telegram_enabled=True, model_provider="fake")
-    with pytest.raises(ValueError, match="TELEGRAM_ALLOWED_USER_IDS"):
-        Settings(
-            _env_file=None,
-            telegram_enabled=True,
-            model_provider="fake",
-            telegram_bot_token="telegram-token-do-not-log",
-        )
-    settings = Settings(
-        _env_file=None,
-        telegram_enabled=True,
-        model_provider="fake",
-        telegram_bot_token="telegram-token-do-not-log",
-        telegram_allowed_user_ids="7, 8",
-    )
-    assert settings.telegram_allowed_user_ids == (7, 8)
-    numeric_setting = Settings(
-        _env_file=None,
-        telegram_enabled=True,
-        model_provider="fake",
-        telegram_bot_token="telegram-token-do-not-log",
-        telegram_allowed_user_ids=7,
-    )
-    assert numeric_setting.telegram_allowed_user_ids == (7,)
-
-
-@pytest.mark.asyncio
-async def test_real_conversation_and_real_phase_five_mcp_integrate_offline() -> None:
-    event = CalendarEvent(
-        "Lecture",
-        datetime(2026, 10, 5, 10, tzinfo=DISPLAY_TIMEZONE),
-        datetime(2026, 10, 5, 12, tzinfo=DISPLAY_TIMEZONE),
-    )
-    request = {
-        "start_date": "2026-10-05",
-        "end_date": "2026-10-05",
-        "timezone": "Asia/Kolkata",
-    }
-    provider = ScriptedModelProvider(
-        [
-            ModelDecision(tool_call=ToolCall("get_weekly_availability", request)),
-            ModelDecision(text="You are busy for 2 hours on Monday."),
-        ]
-    )
-    service = ConversationService(
-        provider,
-        local_client_from_server(
-            create_calendar_mcp_server(
-                AvailabilityService(FakeCalendarReader((event,)))
-            )
-        ),
-        clock=lambda: datetime(2026, 10, 2, tzinfo=DISPLAY_TIMEZONE),
-    )
-    adapter = TelegramAdapter(service, (7,))
-
-    assert await replies_for(adapter, text="How busy am I Monday?") == [
-        "You are busy for 2 hours on Monday."
-    ]
-    assert "2 hours busy" in provider.tool_results[0].result["availability"]
-    assert not provider.tool_results[0].result["presentation"]["days"][0][
-        "candidate_slots"
-    ]
-
-
-def test_invalid_telegram_token_exits_without_echoing_the_secret(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    token = "telegram-token-do-not-echo"
-
-    class FakeApplication:
-        def run_polling(self) -> None:
-            from telegram.error import InvalidToken
-
-            raise InvalidToken(token)
-
-    settings = Settings(
-        _env_file=None,
-        telegram_enabled=True,
-        telegram_bot_token=token,
-        telegram_allowed_user_ids=(7,),
-        model_provider="gemini",
-        gemini_api_key="gemini-key",
-    )
-    monkeypatch.setattr(bot, "Settings", lambda: settings)
-    monkeypatch.setattr(bot, "build_conversation_service", lambda _: object())
-    monkeypatch.setattr(bot, "build_telegram_application", lambda *_: FakeApplication())
-
-    with pytest.raises(SystemExit) as error:
-        bot.main()
-
-    assert token not in str(error.value)
-    assert "rejected" in str(error.value)
-
-
-def test_telegram_admin_config_requires_one_positive_id(monkeypatch) -> None:
-    monkeypatch.setenv("PAM_TELEGRAM_ADMIN_USER_ID", "7")
-    assert Settings(_env_file=None).telegram_admin_user_id == 7
-    for value in ("0", "-7", "7,8", "some_username"):
-        monkeypatch.setenv("PAM_TELEGRAM_ADMIN_USER_ID", value)
-        with pytest.raises(ValueError, match="telegram_admin_user_id"):
-            Settings(_env_file=None)
-
-
-@pytest.fixture
-def telegram_settings():
-    return Settings(
-        _env_file=None,
-        telegram_enabled=True,
-        telegram_bot_token="123:test-token",
-        telegram_allowed_user_ids=(8,),
-        telegram_admin_user_id=7,
-    )
 
 
 @pytest.fixture
@@ -316,6 +60,25 @@ def telegram_requests(monkeypatch: pytest.MonkeyPatch):
     monkeypatch.setattr(httpx.AsyncClient, "send", unexpected_network)
     monkeypatch.setattr(HTTPXRequest, "do_request", do_request)
     return requests
+
+
+@pytest.fixture
+def telegram_settings(tmp_path):
+    return TelegramSettings(
+        _env_file=None,
+        telegram_enabled=True,
+        telegram_bot_token=SecretStr("123:test-token"),
+        telegram_admin_user_id=7,
+        telegram_membership_path=tmp_path / "members.sqlite3",
+    )
+
+
+def save_membership(path, user_id, active):
+    with closing(sqlite3.connect(path)) as database, database:
+        database.execute(
+            "INSERT OR REPLACE INTO telegram_members VALUES (?, ?)",
+            (user_id, active),
+        )
 
 
 def admin_update(
@@ -363,9 +126,7 @@ def admin_update(
 async def test_private_admin_can_open_and_navigate_menu(
     telegram_requests, telegram_settings
 ) -> None:
-    application = bot.build_telegram_application(
-        telegram_settings, Mock(spec=ConversationService)
-    )
+    application = bot.build_telegram_application(telegram_settings)
     async with application:
         await application.process_update(admin_update(application))
         endpoint, menu = telegram_requests[0]
@@ -378,7 +139,7 @@ async def test_private_admin_can_open_and_navigate_menu(
         )
         endpoint, policy = telegram_requests[2]
         assert endpoint == "editMessageText"
-        assert "configured Telegram allowlist" in policy["text"]
+        assert "active membership" in policy["text"]
         back_button = policy["reply_markup"]["inline_keyboard"][0][0]
         await application.process_update(
             admin_update(application, callback=back_button["callback_data"])
@@ -409,9 +170,8 @@ async def test_admin_menu_rejects_unauthorized_commands(
     telegram_requests, telegram_settings, admin_id, user_id, chat_id, chat_type
 ) -> None:
     telegram_settings.telegram_admin_user_id = admin_id
-    application = bot.build_telegram_application(
-        telegram_settings, Mock(spec=ConversationService)
-    )
+    application = bot.build_telegram_application(telegram_settings)
+    save_membership(telegram_settings.telegram_membership_path, 8, True)
     async with application:
         await application.process_update(
             admin_update(
@@ -448,9 +208,8 @@ async def test_admin_buttons_reject_unauthorized_or_unknown_requests(
     response,
 ) -> None:
     telegram_settings.telegram_admin_user_id = admin_id
-    application = bot.build_telegram_application(
-        telegram_settings, Mock(spec=ConversationService)
-    )
+    application = bot.build_telegram_application(telegram_settings)
+    save_membership(telegram_settings.telegram_membership_path, 8, True)
     async with application:
         await application.process_update(
             admin_update(
@@ -467,3 +226,208 @@ async def test_admin_buttons_reject_unauthorized_or_unknown_requests(
     assert endpoint == "answerCallbackQuery"
     assert payload["text"] == response
     assert payload["show_alert"] is True
+
+
+def test_telegram_admin_config_requires_one_positive_id(monkeypatch) -> None:
+    monkeypatch.setenv("PAM_TELEGRAM_ADMIN_USER_ID", "7")
+    assert TelegramSettings(_env_file=None).telegram_admin_user_id == 7
+    for value in ("0", "-7", "7,8", "some_username"):
+        monkeypatch.setenv("PAM_TELEGRAM_ADMIN_USER_ID", value)
+        with pytest.raises(ValueError, match="telegram_admin_user_id"):
+            TelegramSettings(_env_file=None)
+
+
+def test_telegram_starts_with_only_telegram_settings(tmp_path) -> None:
+    env_file = tmp_path / ".env"
+    env_file.write_text(
+        "PAM_TELEGRAM_ENABLED=true\n"
+        "PAM_TELEGRAM_BOT_TOKEN=123:test-token\n"
+        "PAM_TELEGRAM_ADMIN_USER_ID=7\n"
+        "PAM_TELEGRAM_MEMBERSHIP_PATH=members.sqlite3\n"
+        "PAM_TELEGRAM_ALLOWED_USER_IDS=8\n"
+        "PAM_MODEL_PROVIDER=bharatcode\n"
+        "PAM_CALENDAR_BACKEND=google\n"
+        "PAM_DRIVE_ENABLED=true\n"
+        "PAM_MEMORY_BACKEND=supermemory\n",
+        encoding="utf-8",
+    )
+    subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            """
+import sys
+from pam.telegram import bot
+
+settings = bot.TelegramSettings()
+assert settings.telegram_admin_user_id == 7
+bot.build_telegram_application(settings)
+assert settings.telegram_membership_path.is_file()
+assert not hasattr(settings, 'telegram_allowed_user_ids')
+assert not any(
+    name.startswith(('pam.conversation', 'pam.mcp', 'pam.integrations', 'pam.memory'))
+    for name in sys.modules
+)
+""",
+        ],
+        cwd=tmp_path,
+        check=True,
+        timeout=15,
+    )
+
+
+@pytest.mark.parametrize("token", [None, " "])
+def test_enabled_telegram_requires_a_token(token) -> None:
+    with pytest.raises(ValueError, match="TELEGRAM_BOT_TOKEN"):
+        TelegramSettings(
+            _env_file=None, telegram_enabled=True, telegram_bot_token=token
+        )
+
+
+@pytest.mark.parametrize(
+    ("text", "expected"),
+    [
+        ("/start", START_MESSAGE),
+        ("/start synthetic-invite", START_MESSAGE),
+        ("/help", HELP_MESSAGE),
+        ("My private message and appointment details", COMMANDS_ONLY_MESSAGE),
+        ("/new", COMMANDS_ONLY_MESSAGE),
+        ("/unknown", COMMANDS_ONLY_MESSAGE),
+    ],
+)
+async def test_member_requests_return_fixed_replies(
+    telegram_requests, telegram_settings, text, expected
+) -> None:
+    application = bot.build_telegram_application(telegram_settings)
+    save_membership(telegram_settings.telegram_membership_path, 8, True)
+    async with application:
+        await application.process_update(
+            admin_update(application, user_id=8, chat_id=8, text=text)
+        )
+
+    [(endpoint, payload)] = telegram_requests
+    assert endpoint == "sendMessage"
+    assert payload["text"] == expected
+
+
+@pytest.mark.parametrize(
+    ("user_id", "chat_id", "chat_type", "is_bot"),
+    [
+        (9, 9, "private", False),  # unknown
+        (10, 10, "private", False),  # inactive
+        (7, 7, "private", False),  # admin without membership
+        (8, 8, "private", True),
+        (8, -10, "group", False),
+        (8, 9, "private", False),
+        (None, 8, "private", False),
+    ],
+)
+async def test_member_access_denied_outside_active_private_membership(
+    telegram_requests, telegram_settings, user_id, chat_id, chat_type, is_bot
+) -> None:
+    application = bot.build_telegram_application(telegram_settings)
+    save_membership(telegram_settings.telegram_membership_path, 8, True)
+    save_membership(telegram_settings.telegram_membership_path, 10, False)
+    async with application:
+        await application.process_update(
+            admin_update(
+                application,
+                user_id=user_id,
+                chat_id=chat_id,
+                chat_type=chat_type,
+                is_bot=is_bot,
+                text="/start",
+            )
+        )
+
+    [(endpoint, payload)] = telegram_requests
+    assert endpoint == "sendMessage"
+    assert payload["text"] == ACCESS_DENIED_MESSAGE
+
+
+async def test_membership_persists_and_is_checked_each_time(
+    telegram_requests, telegram_settings
+) -> None:
+    path = telegram_settings.telegram_membership_path
+    first = bot.build_telegram_application(telegram_settings)
+    async with first:
+        await first.process_update(
+            admin_update(first, user_id=8, chat_id=8, text="/help")
+        )
+        save_membership(path, 8, True)
+        await first.process_update(
+            admin_update(first, user_id=8, chat_id=8, text="/help")
+        )
+
+    second = bot.build_telegram_application(telegram_settings)
+    async with second:
+        await second.process_update(
+            admin_update(second, user_id=8, chat_id=8, text="/help")
+        )
+        save_membership(path, 8, False)
+        await second.process_update(
+            admin_update(second, user_id=8, chat_id=8, text="/help")
+        )
+
+    assert [payload["text"] for _, payload in telegram_requests] == [
+        ACCESS_DENIED_MESSAGE,
+        HELP_MESSAGE,
+        HELP_MESSAGE,
+        ACCESS_DENIED_MESSAGE,
+    ]
+
+
+@pytest.mark.parametrize("broken_store", ["missing", "corrupt"])
+async def test_storage_failure_denies_access(
+    telegram_requests, telegram_settings, broken_store, caplog, monkeypatch
+) -> None:
+    monkeypatch.setattr(logging.getLogger("pam"), "propagate", True)
+    application = bot.build_telegram_application(telegram_settings)
+    path = telegram_settings.telegram_membership_path
+    save_membership(path, 8, True)
+    if broken_store == "missing":
+        path.unlink()
+    else:
+        path.write_bytes(b"invalid SQLite data")
+    async with application:
+        await application.process_update(
+            admin_update(application, user_id=8, chat_id=8, text="/help")
+        )
+
+    [(endpoint, payload)] = telegram_requests
+    assert endpoint == "sendMessage"
+    assert payload["text"] == ACCESS_DENIED_MESSAGE
+    assert caplog.messages == ["Telegram membership lookup failed"]
+
+
+def test_unavailable_storage_at_startup_stops_before_polling(
+    telegram_settings, monkeypatch
+) -> None:
+    telegram_settings.telegram_membership_path = (
+        telegram_settings.telegram_membership_path.parent
+        / "missing"
+        / "members.sqlite3"
+    )
+    monkeypatch.setattr(bot, "TelegramSettings", lambda: telegram_settings)
+    with pytest.raises(SystemExit, match="membership storage is unavailable"):
+        bot.main()
+
+
+def test_invalid_telegram_token_exits_without_echoing_the_secret(
+    telegram_settings, monkeypatch
+) -> None:
+    from telegram.error import InvalidToken
+
+    token = "telegram-token-do-not-echo"
+    telegram_settings.telegram_bot_token = SecretStr(token)
+    application = bot.build_telegram_application(telegram_settings)
+
+    def reject_token(self, **kwargs):
+        assert kwargs["allowed_updates"] == ["message", "callback_query"]
+        raise InvalidToken(token)
+
+    monkeypatch.setattr(bot, "TelegramSettings", lambda: telegram_settings)
+    monkeypatch.setattr(type(application), "run_polling", reject_token)
+    with pytest.raises(SystemExit, match="was rejected") as error:
+        bot.main()
+    assert token not in str(error.value)

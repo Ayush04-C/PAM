@@ -1,10 +1,9 @@
 """Private, model-free controls for the configured Telegram administrator."""
 
 from telegram import InlineKeyboardButton, InlineKeyboardMarkup, Message, Update
-from telegram.constants import ChatType
 from telegram.ext import ContextTypes
 
-from pam.telegram.adapter import ACCESS_DENIED_MESSAGE
+from pam.telegram.adapter import ACCESS_DENIED_MESSAGE, private_user_id
 
 ADMIN_CALLBACK_PATTERN = r"^pam_admin:"
 _HOME = "pam_admin:home"
@@ -17,7 +16,7 @@ _SCREENS = {
         ),
     ),
     _ACCESS: (
-        "Bot access is controlled by the configured Telegram allowlist.",
+        "Bot access requires an active membership.",
         InlineKeyboardMarkup([[InlineKeyboardButton("Back", callback_data=_HOME)]]),
     ),
 }
@@ -58,19 +57,3 @@ class TelegramAdmin:
         await query.answer()
         text, keyboard = screen
         await query.edit_message_text(text, reply_markup=keyboard)
-
-
-def private_user_id(update: Update) -> int | None:
-    """Identify a human sender in their own private bot chat."""
-    user = update.effective_user
-    chat = update.effective_chat
-    if (
-        user is not None
-        and not user.is_bot
-        and user.id > 0
-        and chat is not None
-        and chat.type == ChatType.PRIVATE
-        and chat.id == user.id
-    ):
-        return user.id
-    return None

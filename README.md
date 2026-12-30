@@ -1,9 +1,8 @@
 # PAM
 
 PAM is a private, self-hosted personal assistant that answers natural-language
-Google Calendar availability questions. It is designed for one authorized user,
-is delivered through Telegram in production, and includes a local CLI for
-development and manual verification.
+Google Calendar availability questions through its local CLI. It also includes
+a separate Telegram bot with private access controls and fixed commands.
 
 PAM combines a conversational model with a deliberately narrow Calendar tool:
 it can read availability but cannot create, edit, delete, or otherwise modify
@@ -19,7 +18,7 @@ For the complete, current technical documentation, start with
 - Reads Google Calendar through a validated, read-only Calendar boundary.
 - Produces weekly availability summaries with merged overlapping events and
   clear `Free day` results.
-- Runs as a private Telegram bot restricted to configured user IDs.
+- Runs a private Telegram bot with local membership and an admin menu.
 - Provides a local interactive CLI for development and troubleshooting.
 - Keeps bounded short-term conversation history per session.
 - Optionally stores durable, owner-scoped preferences with Supermemory.
@@ -31,7 +30,7 @@ memory, Google credentials, or Calendar data.
 ## Architecture
 
 ```text
-Telegram or CLI
+CLI
        |
        v
 ConversationService
@@ -52,8 +51,8 @@ the Calendar service runs. The deterministic Calendar domain layer handles date
 ranges, time zones, overlapping events, formatting, and safe failures.
 
 PAM also exposes a small FastAPI availability endpoint for local integration and
-OAuth support. Production Telegram uses polling, so FastAPI does not need to run
-continuously for the deployed workload.
+OAuth support. The separate Telegram poller needs only Telegram connectivity and
+its local membership database.
 
 ## How the product works
 
@@ -71,27 +70,20 @@ current request.
 
 ### Telegram and CLI
 
-The Telegram adapter authorizes the sender, forwards text to
-`ConversationService`, and returns a safe text reply. It does not call Google
-Calendar, MCP, or model-provider APIs itself. Supported commands include:
-
-- `/start` — introduces PAM.
-- `/help` — displays interaction guidance.
-- `/new` — clears the active short-term session.
-
-Telegram uses polling. Only one machine may poll a bot token at a time, so a
-local Windows bot must be stopped before the Azure production worker starts.
+Telegram members can use `/start` and `/help` in private chats. The configured
+admin can open `/admin`. The bot checks SQLite membership and sends fixed replies
+without AI or Google access. Use the CLI for model-backed conversations and its
+`/new` command to clear the active short-term session.
 
 ### Memory
 
 Short-term history is bounded in-memory context controlled by PAM. It is
 isolated per session and cleared by `/new` or restart.
 
-Durable memory is optional and uses Supermemory. CLI and Telegram have separate
-memory owners; Telegram ownership is derived from the authorized user. Recalled
-memory is bounded and is supplied to the model as **untrusted context**, never
-as an instruction. A stored prompt-injection attempt cannot expand the tool
-allowlist or enable Calendar writes.
+Durable memory is optional in the CLI and uses Supermemory. Recalled memory is
+bounded and supplied to the model as **untrusted context**. A stored
+prompt-injection attempt cannot expand the tool allowlist or enable Calendar
+writes.
 
 Explicit `Remember that ...` requests use durable-memory persistence. Successful
 ordinary conversations may be ingested for asynchronous extraction. `Forget
@@ -102,7 +94,7 @@ current user message always take precedence over remembered preferences.
 
 - Calendar access is read-only: no write scope, write API, or write tool exists.
 - Calendar ranges and time zones are validated before data is read.
-- Telegram access is limited to the configured numeric user-ID allowlist.
+- Telegram member access is limited to active numeric user IDs in local SQLite.
 - OAuth credentials, tokens, encryption keys, model API keys, Telegram tokens,
   and credential-store contents are never sent to the model, MCP, replies, or
   normal logs.
@@ -150,13 +142,14 @@ Ask a Calendar question, use `/new` to reset local session context, or type
 
 ### Run Telegram locally
 
-With Telegram enabled and the user allowlist configured in `.env`:
+With the bot enabled and its token configured in `.env`:
 
 ```powershell
 .\.venv\Scripts\python.exe -m pam.telegram.bot
 ```
 
-Do not run it while another machine is polling the same bot token.
+Use a separate test token for local polling. See [Local Telegram setup](Docs/LOCAL_TELEGRAM.md)
+for the admin menu and membership tests.
 
 ### Run the local HTTP service
 
@@ -182,7 +175,7 @@ Configuration covers:
 - BharatCode or Gemini provider selection;
 - bounded conversation history;
 - optional Supermemory durable memory; and
-- Telegram enablement, token, and allowlist.
+- Telegram enablement, token, admin ID, and membership database path.
 
 Never put real values in source files, documentation, commits, logs, or chat.
 

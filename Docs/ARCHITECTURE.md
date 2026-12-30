@@ -2,12 +2,12 @@
 
 ## System overview
 
-PAM is a Python 3.12 assistant. CLI and Telegram input reaches `ConversationService`, which asks the configured model provider for a reply. A provider may request the single approved Calendar tool. PAM invokes a private local MCP client/server pair and returns the structured result to the provider. PAM can also recall and ingest durable user memory through Supermemory. FastAPI exposes health, availability, and local Google OAuth endpoints; it is not the Telegram transport.
+PAM is a Python 3.12 assistant. CLI input reaches `ConversationService`, which asks the configured model provider for a reply and can use Calendar tools through local MCP. PAM can also recall and ingest durable memory through Supermemory. The Telegram poller handles fixed commands and checks local SQLite membership independently. FastAPI exposes health, availability, and local Google OAuth endpoints.
 
 ```mermaid
 flowchart TD
     CLI[CLI] --> CS[ConversationService]
-    TG[Telegram polling adapter] --> CS
+    TG[Telegram polling adapter] --> DB[Local membership database]
     CS --> MP[Configured model provider: BharatCode or Gemini]
     CS --> MC[CalendarMcpClient]
     MC --> MS[Local MCP server over stdio]
@@ -27,7 +27,8 @@ flowchart TD
 
 | Component | Responsibility | Important boundary |
 | --- | --- | --- |
-| CLI / Telegram adapter | Converts input to a session and memory owner; renders a text response. | Neither adapter calls Google directly. |
+| CLI | Converts input to a session and memory owner and renders a text response. | Uses `ConversationService` for model-backed requests. |
+| Telegram poller | Checks member and admin access and sends fixed replies. | Uses Telegram and local SQLite only. |
 | `ConversationService` | Serializes a session, recalls memory, runs the bounded provider/tool loop, commits transient history, and handles `/new`. | It permits only `get_weekly_availability`. |
 | BharatCode / Gemini adapters | Convert provider SDK requests/responses to provider-neutral model types. | Provider output is untrusted. |
 | `CalendarMcpClient` and local MCP server | Discover and execute the one Calendar MCP tool over local stdio. | MCP is private, not an Internet-facing Calendar API. |

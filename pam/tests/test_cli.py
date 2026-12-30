@@ -104,19 +104,3 @@ async def test_interactive_status_new_and_normal_turns(monkeypatch, capsys):
     assert len(provider.turns) == 2
     assert provider.turns[1].history == ()
     assert len(services) == 1
-
-
-def test_telegram_receives_the_same_configured_limit(monkeypatch):
-    from pam.telegram import bot
-
-    settings = Settings(_env_file=None, drive_max_context_chars=321)
-    captured = {}
-
-    def capture_service(config, **kwargs):
-        captured["settings"] = config
-        captured.update(kwargs)
-        return object()
-
-    monkeypatch.setattr(bot, "create_conversation_service", capture_service)
-    bot.build_conversation_service(settings)
-    assert captured["settings"].drive_max_context_chars == 321
