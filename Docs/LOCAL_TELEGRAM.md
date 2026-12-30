@@ -36,6 +36,12 @@ The enabled bot fails closed if its token or numeric user-ID allowlist is
 missing. It accepts only one-to-one private chats. Unauthorized, group, channel,
 and malformed updates never reach `ConversationService`.
 
+## Open the admin menu
+
+Set `PAM_TELEGRAM_ADMIN_USER_ID` to your numeric Telegram user ID, restart the
+bot, and send `/admin` in its private chat. The **Access policy** button shows
+how membership is configured.
+
 ## Run
 
 ```powershell

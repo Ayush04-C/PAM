@@ -2,9 +2,15 @@
 
 from __future__ import annotations
 
+import json
 from datetime import datetime
+from unittest.mock import Mock
+from urllib.parse import urlsplit
 
+import httpx
 import pytest
+from telegram import Update
+from telegram.request import HTTPXRequest
 
 from pam.application import AvailabilityService, FakeCalendarReader
 from pam.config import Settings
@@ -263,3 +269,201 @@ def test_telegram_admin_config_requires_one_positive_id(monkeypatch) -> None:
         monkeypatch.setenv("PAM_TELEGRAM_ADMIN_USER_ID", value)
         with pytest.raises(ValueError, match="telegram_admin_user_id"):
             Settings(_env_file=None)
+
+
+@pytest.fixture
+def telegram_settings():
+    return Settings(
+        _env_file=None,
+        telegram_enabled=True,
+        telegram_bot_token="123:test-token",
+        telegram_allowed_user_ids=(8,),
+        telegram_admin_user_id=7,
+    )
+
+
+@pytest.fixture
+def telegram_requests(monkeypatch: pytest.MonkeyPatch):
+    requests = []
+
+    async def do_request(self, url, method, request_data=None, **kwargs):
+        assert urlsplit(url).hostname == "api.telegram.org"
+        endpoint = url.rsplit("/", 1)[-1]
+        payload = request_data.parameters if request_data is not None else {}
+        if endpoint == "getMe":
+            result = {
+                "id": 999,
+                "first_name": "PAM",
+                "username": "pam_bot",
+                "is_bot": True,
+            }
+        else:
+            assert endpoint in {"sendMessage", "answerCallbackQuery", "editMessageText"}
+            requests.append((endpoint, payload))
+            result = True
+            if endpoint == "sendMessage":
+                result = {
+                    "message_id": 2,
+                    "date": 1,
+                    "chat": {"id": payload["chat_id"], "type": "private"},
+                    "text": payload["text"],
+                }
+        return 200, json.dumps({"ok": True, "result": result}).encode()
+
+    async def unexpected_network(*args, **kwargs):
+        pytest.fail("Telegram attempted an external request outside the mocked Bot API")
+
+    monkeypatch.setattr(httpx.AsyncClient, "send", unexpected_network)
+    monkeypatch.setattr(HTTPXRequest, "do_request", do_request)
+    return requests
+
+
+def admin_update(
+    application,
+    *,
+    user_id=7,
+    chat_id=7,
+    chat_type="private",
+    callback=None,
+    inline=False,
+    text="/admin",
+    is_bot=False,
+):
+    sender = {"id": user_id, "first_name": "Tester", "is_bot": is_bot}
+    message = {
+        "message_id": 1,
+        "date": 1,
+        "chat": {"id": chat_id, "type": chat_type},
+        "text": text,
+    }
+    if text.startswith("/"):
+        message["entities"] = [
+            {"type": "bot_command", "offset": 0, "length": len(text.split()[0])}
+        ]
+    payload = {"update_id": 1}
+    if callback is None:
+        if user_id is not None:
+            message["from"] = sender
+        payload["message"] = message
+    else:
+        query = {
+            "id": "test",
+            "from": sender,
+            "chat_instance": "test",
+            "data": callback,
+        }
+        if inline:
+            query["inline_message_id"] = "test"
+        else:
+            query["message"] = message
+        payload["callback_query"] = query
+    return Update.de_json(payload, application.bot)
+
+
+async def test_private_admin_can_open_and_navigate_menu(
+    telegram_requests, telegram_settings
+) -> None:
+    application = bot.build_telegram_application(
+        telegram_settings, Mock(spec=ConversationService)
+    )
+    async with application:
+        await application.process_update(admin_update(application))
+        endpoint, menu = telegram_requests[0]
+        assert endpoint == "sendMessage"
+        assert menu["text"] == "PAM admin"
+        access_button = menu["reply_markup"]["inline_keyboard"][0][0]
+        assert access_button["text"] == "Access policy"
+        await application.process_update(
+            admin_update(application, callback=access_button["callback_data"])
+        )
+        endpoint, policy = telegram_requests[2]
+        assert endpoint == "editMessageText"
+        assert "configured Telegram allowlist" in policy["text"]
+        back_button = policy["reply_markup"]["inline_keyboard"][0][0]
+        await application.process_update(
+            admin_update(application, callback=back_button["callback_data"])
+        )
+        assert telegram_requests[4][1]["text"] == "PAM admin"
+
+    assert [endpoint for endpoint, _ in telegram_requests] == [
+        "sendMessage",
+        "answerCallbackQuery",
+        "editMessageText",
+        "answerCallbackQuery",
+        "editMessageText",
+    ]
+
+
+@pytest.mark.parametrize(
+    ("admin_id", "user_id", "chat_id", "chat_type"),
+    [
+        (7, 8, 8, "private"),
+        (7, 9, 9, "private"),
+        (7, 7, -10, "supergroup"),
+        (7, 7, 8, "private"),
+        (7, None, 7, "private"),
+        (None, 7, 7, "private"),
+    ],
+)
+async def test_admin_menu_rejects_unauthorized_commands(
+    telegram_requests, telegram_settings, admin_id, user_id, chat_id, chat_type
+) -> None:
+    telegram_settings.telegram_admin_user_id = admin_id
+    application = bot.build_telegram_application(
+        telegram_settings, Mock(spec=ConversationService)
+    )
+    async with application:
+        await application.process_update(
+            admin_update(
+                application, user_id=user_id, chat_id=chat_id, chat_type=chat_type
+            )
+        )
+
+    [(endpoint, payload)] = telegram_requests
+    assert endpoint == "sendMessage"
+    assert payload["text"] == ACCESS_DENIED_MESSAGE
+    assert "reply_markup" not in payload
+
+
+@pytest.mark.parametrize(
+    ("admin_id", "user_id", "chat_id", "chat_type", "inline", "action", "response"),
+    [
+        (7, 8, 8, "private", False, "access", ACCESS_DENIED_MESSAGE),
+        (7, 7, -10, "group", False, "access", ACCESS_DENIED_MESSAGE),
+        (7, 7, 8, "private", False, "home", ACCESS_DENIED_MESSAGE),
+        (7, 7, 7, "private", True, "home", ACCESS_DENIED_MESSAGE),
+        (None, 7, 7, "private", False, "access", ACCESS_DENIED_MESSAGE),
+        (7, 7, 7, "private", False, "other", "Menu option unavailable."),
+    ],
+)
+async def test_admin_buttons_reject_unauthorized_or_unknown_requests(
+    telegram_requests,
+    telegram_settings,
+    admin_id,
+    user_id,
+    chat_id,
+    chat_type,
+    inline,
+    action,
+    response,
+) -> None:
+    telegram_settings.telegram_admin_user_id = admin_id
+    application = bot.build_telegram_application(
+        telegram_settings, Mock(spec=ConversationService)
+    )
+    async with application:
+        await application.process_update(
+            admin_update(
+                application,
+                user_id=user_id,
+                chat_id=chat_id,
+                chat_type=chat_type,
+                inline=inline,
+                callback=f"pam_admin:{action}",
+            )
+        )
+
+    [(endpoint, payload)] = telegram_requests
+    assert endpoint == "answerCallbackQuery"
+    assert payload["text"] == response
+    assert payload["show_alert"] is True

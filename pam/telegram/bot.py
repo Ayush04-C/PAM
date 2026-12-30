@@ -11,6 +11,7 @@ from telegram.ext import (
     Application,
     ApplicationBuilder,
     CallbackContext,
+    CallbackQueryHandler,
     CommandHandler,
     ContextTypes,
     ExtBot,
@@ -24,6 +25,7 @@ from pam.conversation.factory import create_conversation_service
 from pam.conversation.service import ConversationService
 from pam.logging import configure_logging
 from pam.telegram.adapter import Reply, TelegramAdapter
+from pam.telegram.admin import ADMIN_CALLBACK_PATTERN, TelegramAdmin
 
 logger = logging.getLogger("pam.telegram")
 
@@ -119,6 +121,7 @@ def build_telegram_application(
         capability_help=conversation_service.capability_help,
     )
     handler = TelegramUpdateHandler(adapter)
+    admin = TelegramAdmin(settings.telegram_admin_user_id)
     application = (
         ApplicationBuilder()
         .token(settings.telegram_bot_token.get_secret_value())
@@ -127,6 +130,10 @@ def build_telegram_application(
     application.add_handler(CommandHandler("start", handler.start))
     application.add_handler(CommandHandler("help", handler.help))
     application.add_handler(CommandHandler("new", handler.new))
+    application.add_handler(CommandHandler("admin", admin.open_menu))
+    application.add_handler(
+        CallbackQueryHandler(admin.select, pattern=ADMIN_CALLBACK_PATTERN)
+    )
     application.add_handler(
         MessageHandler(filters.TEXT & ~filters.COMMAND, handler.text)
     )
