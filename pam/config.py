@@ -52,6 +52,7 @@ class Settings(BaseSettings):
     telegram_enabled: bool = False
     telegram_bot_token: SecretStr | None = None
     telegram_allowed_user_ids: tuple[int, ...] = ()
+    telegram_admin_user_id: int | None = Field(default=None, gt=0)
 
     @field_validator("telegram_allowed_user_ids", mode="before")
     @classmethod

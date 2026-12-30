@@ -254,3 +254,12 @@ def test_invalid_telegram_token_exits_without_echoing_the_secret(
 
     assert token not in str(error.value)
     assert "rejected" in str(error.value)
+
+
+def test_telegram_admin_config_requires_one_positive_id(monkeypatch) -> None:
+    monkeypatch.setenv("PAM_TELEGRAM_ADMIN_USER_ID", "7")
+    assert Settings(_env_file=None).telegram_admin_user_id == 7
+    for value in ("0", "-7", "7,8", "some_username"):
+        monkeypatch.setenv("PAM_TELEGRAM_ADMIN_USER_ID", value)
+        with pytest.raises(ValueError, match="telegram_admin_user_id"):
+            Settings(_env_file=None)
