@@ -11,10 +11,32 @@ from pydantic import Field, SecretStr, field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
-class Settings(BaseSettings):
+class TelegramSettings(BaseSettings):
+    """Load only what the standalone Telegram process needs."""
+
+    model_config = SettingsConfigDict(
+        env_file=".env", env_prefix="PAM_", extra="ignore"
+    )
+
+    telegram_enabled: bool = False
+    telegram_bot_token: SecretStr | None = None
+    telegram_admin_user_id: int | None = Field(default=None, gt=0)
+    telegram_membership_path: Path = Path(".pam-telegram-members.sqlite3")
+
+    @model_validator(mode="after")
+    def require_telegram_token(self) -> TelegramSettings:
+        token = self.telegram_bot_token
+        if self.telegram_enabled and (
+            token is None or not token.get_secret_value().strip()
+        ):
+            raise ValueError("TELEGRAM_BOT_TOKEN is required when Telegram is enabled")
+        return self
+
+
+class Settings(TelegramSettings):
     """Settings read from PAM_-prefixed environment variables."""
 
-    model_config = SettingsConfigDict(env_file=".env", env_prefix="PAM_")
+    model_config = SettingsConfigDict(extra="forbid")
 
     environment: Literal["development", "production"] = "development"
     app_secret: SecretStr | None = None
@@ -49,8 +71,7 @@ class Settings(BaseSettings):
     conversation_debug_tool_calls: bool = False
     conversation_max_history_messages: int = 20
     conversation_max_sessions: int = 100
-    telegram_enabled: bool = False
-    telegram_bot_token: SecretStr | None = None
+    # Accept existing shared dotenv files during the transition to SQLite.
     telegram_allowed_user_ids: tuple[int, ...] = ()
 
     @field_validator("telegram_allowed_user_ids", mode="before")
@@ -145,15 +166,6 @@ class Settings(BaseSettings):
             raise ValueError(
                 "SUPERMEMORY_API_KEY is required when memory backend is supermemory"
             )
-        if self.telegram_enabled:
-            if self.telegram_bot_token is None:
-                raise ValueError(
-                    "TELEGRAM_BOT_TOKEN is required when Telegram is enabled"
-                )
-            if not self.telegram_allowed_user_ids:
-                raise ValueError(
-                    "TELEGRAM_ALLOWED_USER_IDS is required when Telegram is enabled"
-                )
         if not 1 <= self.conversation_max_history_messages <= 100:
             raise ValueError(
                 "CONVERSATION_MAX_HISTORY_MESSAGES must be between 1 and 100"

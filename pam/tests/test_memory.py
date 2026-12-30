@@ -14,7 +14,6 @@ from pam.conversation.service import ConversationService
 from pam.memory.models import MemoryOwnerId, RecalledMemory
 from pam.memory.service import MemoryUnavailable
 from pam.memory.supermemory import SupermemoryMemoryService
-from pam.telegram.adapter import TelegramAdapter
 
 
 class FakeMemoryService:
@@ -429,42 +428,28 @@ async def test_memory_is_untrusted_and_failures_do_not_break_conversation() -> N
 
 
 @pytest.mark.asyncio
-async def test_telegram_owner_persistence_and_forget_isolation() -> None:
+async def test_memory_owner_persistence_and_forget_isolation() -> None:
     memory = FakeMemoryService()
     first = ConversationService(
         ScriptedModelProvider([ModelDecision(text="Noted.")]),
         NoCalendar(),
         memory_service=memory,
     )
-    replies: list[str] = []
-
-    async def reply(text: str) -> None:
-        replies.append(text)
-
-    await TelegramAdapter(first, (7,)).handle_text(
-        user_id=7,
-        chat_type="private",
-        text="Remember that I prefer evenings.",
-        reply=reply,
-    )
+    owner = MemoryOwnerId("owner-one")
+    await first.respond("Remember that I prefer evenings.", memory_owner=owner)
     second_provider = ScriptedModelProvider(
         [ModelDecision(text="You prefer evenings.")]
     )
     second = ConversationService(second_provider, NoCalendar(), memory_service=memory)
-    await TelegramAdapter(second, (7,)).handle_text(
-        user_id=7,
-        chat_type="private",
-        text="When do I prefer meetings?",
-        reply=reply,
-    )
+    await second.respond("When do I prefer meetings?", memory_owner=owner)
     assert second_provider.turns[0].memories == (RecalledMemory("I prefer evenings."),)
     await second.respond(
-        "Forget that I prefer evenings.", memory_owner=MemoryOwnerId("telegram:8")
+        "Forget that I prefer evenings.", memory_owner=MemoryOwnerId("owner-two")
     )
-    assert memory.memories["telegram:7"]
-    assert await second.respond(
-        "Forget that ", memory_owner=MemoryOwnerId("telegram:7")
-    ) == ("I couldn't forget that memory. Please try again.")
+    assert memory.memories[owner.value]
+    assert await second.respond("Forget that ", memory_owner=owner) == (
+        "I couldn't forget that memory. Please try again."
+    )
 
 
 @pytest.mark.asyncio

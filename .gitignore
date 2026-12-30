@@ -12,6 +12,7 @@ __pycache__/
 !.env.example
 .pam-google-credentials.bin
 .pam-drive-credentials.bin
+.pam-telegram-members.sqlite3*
 .pam-credential-*
 .idea/
 .vscode/

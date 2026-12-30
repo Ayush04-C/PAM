@@ -1,69 +1,73 @@
-# Local Telegram text bot
+# Local Telegram setup
 
-Phase 7 connects Telegram private text messages to the existing
-`ConversationService`. It uses long polling locally; no public webhook, tunnel,
-Nginx, or deployment infrastructure is required.
+The Telegram bot uses private chats, local SQLite membership, and fixed replies.
+It runs independently of the model provider, Google integrations, and memory.
 
-```text
-Telegram private chat -> TelegramAdapter -> ConversationService -> Gemini -> Calendar MCP
-```
+## Configure a test bot
 
-The adapter is transport-only. It never calls Google Calendar, MCP tools,
-Gemini SDK APIs, OAuth, or credential storage directly.
+1. Create a separate bot with `/newbot` in [@BotFather](https://t.me/BotFather).
+2. In your checkout’s ignored `.env`, set the bot token and your numeric Telegram
+   user ID. The admin ID is optional. Use the default Git-ignored database path.
 
-## Create and configure a bot
+   ```dotenv
+   PAM_TELEGRAM_ENABLED=true
+   PAM_TELEGRAM_BOT_TOKEN=replace-with-your-test-bot-token
+   PAM_TELEGRAM_ADMIN_USER_ID=123456789
+   PAM_TELEGRAM_MEMBERSHIP_PATH=.pam-telegram-members.sqlite3
+   ```
 
-1. In Telegram, open the official **BotFather** account.
-2. Send `/newbot`, choose a display name, then choose a valid bot username.
-3. Copy the generated token and save it only in the ignored local `.env`.
-4. Find your numeric Telegram user ID. A safe method is to send `/start` to a
-   reputable ID-display bot, then remove it; never use a username as PAM
-   authorization.
-5. Add only your numeric ID to `PAM_TELEGRAM_ALLOWED_USER_IDS`.
+3. From the repository root, start polling:
 
-Example local-only configuration:
+   ```powershell
+   .\.venv\Scripts\python.exe -m pam.telegram.bot
+   ```
 
-```dotenv
-PAM_TELEGRAM_ENABLED=true
-PAM_TELEGRAM_BOT_TOKEN=your-token
-PAM_TELEGRAM_ALLOWED_USER_IDS=123456789
-PAM_MODEL_PROVIDER=gemini
-PAM_GEMINI_API_KEY=your-gemini-key
-PAM_CALENDAR_BACKEND=google
-```
+4. In your private chat with the test bot, send `/admin`. This works for the
+   configured admin regardless of membership. On a new database, `/help`
+   returns `Access denied.` because membership starts empty.
 
-The enabled bot fails closed if its token or numeric user-ID allowlist is
-missing. It accepts only one-to-one private chats. Unauthorized, group, channel,
-and malformed updates never reach `ConversationService`.
+An existing `PAM_TELEGRAM_ALLOWED_USER_IDS` setting grants no membership. Stage 2
+introduced the database and read checks. Keep the database in a private directory.
+It is ordinary SQLite and contains numeric Telegram IDs, membership status, and
+invite records. Use one poller per bot token and press `Ctrl+C` when you finish
+a local test.
 
-## Run
+## Invite someone from Telegram
+
+1. In `/admin`, tap **Create invite** and share the generated link with the intended
+   recipient. The link expires in 24 hours. The first account to open it and tap
+   **Start** claims it and waits for your decision.
+2. In your private bot chat, confirm the applicant’s numeric Telegram ID before
+   tapping **Approve** or **Deny**. A forwarded link can be claimed by someone
+   else. Approval is the step that grants access, and it must happen before the
+   link expires.
+3. After approval, the member can send `/help` and `/start`. If the member is told
+   that the approval request could not be delivered, they can reopen the same
+   link from the account that first claimed it.
+
+## Manage members and invites
+
+- In `/admin` → **Members**, select an active member’s numeric Telegram ID, then
+  tap **Revoke access** to confirm. Their next request is denied, and any pending
+  invites already claimed by that account are canceled.
+- In `/admin` → **Invites**, select an open link or pending request to see its
+  expiration time in UTC. Tap **Cancel invite** to invalidate it immediately.
+  Pending requests also have **Approve** and **Deny** buttons in this view.
+- Use **Next** and **Previous** to browse longer lists. An aborted or repeated
+  action leaves the current membership or invite state intact.
+
+The bot upgrades existing membership databases at startup and retains their
+records. Only the configured admin can view or use these screens from their own
+private bot chat.
+
+## Run the local Telegram tests
 
 ```powershell
-.\.venv\Scripts\python.exe -m pam.telegram.bot
+.\.venv\Scripts\python.exe -m pytest -q pam/tests/test_telegram.py
 ```
 
-Open the bot and send `/start`, `/help`, `/new`, or a text question such as
-`How busy am I today?`. `/start` and `/help` are static responses and do not
-call a provider or Calendar MCP. `/new` clears only the authorized private
-chat's in-memory context without calling a provider or MCP. Other authorized
-text reaches the same bounded multi-turn `ConversationService` used by the
-local CLI.
-
-Only text is supported in Phase 7. Media receives a short text-only response.
-Incoming text is limited to 4,096 characters. Longer plain-text answers are
-split safely at whitespace boundaries, using Telegram's 4,096-character
-`sendMessage` limit.
-
-## Privacy and manual check
-
-The bot token, Gemini key, OAuth tokens, credential encryption key, and Calendar
-credentials are never sent to Gemini, MCP, Telegram replies, or logs. PAM does
-not log full Telegram text or Calendar output. Set
-`PAM_CONVERSATION_DEBUG_TOOL_CALLS=true` only when needed; it logs the invoked
-tool name, not its arguments or result.
-
-Before treating the bot as ready, verify `/start`, `/help`, an availability
-question, a multi-day question, and a delete request (which must remain
-read-only). Also verify an unauthorized account and a group cannot trigger a
-Calendar query. Do not enable BotFather payments, inline mode, administration,
-location, or other unrelated capabilities.
+The tests use temporary SQLite databases and simulated Telegram updates. They
+cover membership, invite expiry and cancellation, concurrent claims and decisions,
+revocation and stale buttons, database upgrades, notification retry, and
+unauthorized admin actions. Test traffic uses no live Telegram or AI calls and
+needs no second account.

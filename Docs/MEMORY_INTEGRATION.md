@@ -4,7 +4,7 @@
 
 PAM optionally uses Supermemory for long-term preferences and facts. It is enabled with `PAM_MEMORY_BACKEND=supermemory`; `disabled` provides safe no-op recall/passive ingestion and makes explicit Remember/Forget report failure rather than claim success.
 
-Each logical owner is isolated with an opaque container tag derived from a SHA-256 hash of the owner identifier. The raw owner ID is not sent as the container tag. CLI uses the configured `PAM_MEMORY_CLI_OWNER_ID`; Telegram uses the authenticated user ID, so one Telegram user cannot recall or forget another user's container. Default direct service usage derives an owner from the session.
+Each logical owner is isolated with an opaque container tag derived from a SHA-256 hash of the owner identifier. The CLI uses the configured `PAM_MEMORY_CLI_OWNER_ID`, and direct service usage derives an owner from the session by default. The Telegram process handles its commands without memory.
 
 ## Operations
 

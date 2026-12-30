@@ -2,7 +2,7 @@
 
 ## Conversation lifecycle
 
-`ConversationService` is the shared application layer for CLI and Telegram. It serializes each `session_id` with an async lock, so a session's history is not interleaved by concurrent messages. The default `InMemoryConversationStore` holds a bounded LRU set of sessions and a bounded number of messages per session; it is intentionally lost on process restart.
+`ConversationService` runs the CLI’s model-backed workflow. It serializes each `session_id` with an async lock, so a session's history is not interleaved by concurrent messages. The default `InMemoryConversationStore` holds a bounded LRU set of sessions and a bounded number of messages per session. The store is lost on process restart.
 
 For an ordinary non-empty message the service builds a provider-neutral turn with system instruction/current time/allowed MCP tools/history/message. Calendar is available as before; Drive metadata tools require current owner-bound read and model-transfer permission. Automatic memory recall/ingestion is skipped for Drive-eligible turns and sensitive history. Other successful non-tool turns retain normal memory behavior. Successful derived answers retain Drive provenance in transient history. See [Stage 7](Driver/STAGE_07_ROUTING.md).
 
@@ -10,7 +10,7 @@ For an ordinary non-empty message the service builds a provider-neutral turn wit
 
 ## Provider abstraction
 
-CLI and Telegram construct dependencies through `create_conversation_service`.
+The CLI constructs its dependencies through `create_conversation_service`.
 Stage 8 stores at most 50 verified file choices per session for 30 minutes, with
 query-bound continuation tokens, owner/grant/destination checks, numbered
 clarification and fresh metadata lookup for selected files. `/new` also clears
