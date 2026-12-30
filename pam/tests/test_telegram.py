@@ -680,3 +680,270 @@ def test_membership_write_failure_rolls_back_approval(tmp_path) -> None:
         database.execute("DROP TRIGGER reject_membership")
     assert store.decide_invite(claim.invite_id, "approved") == 8
     assert store.is_active(8)
+
+
+def screen_buttons(requests):
+    return {
+        button["text"]: button["callback_data"]
+        for row in requests[-1][1]["reply_markup"]["inline_keyboard"]
+        for button in row
+    }
+
+
+async def press_admin_button(application, requests, label):
+    callback = screen_buttons(requests)[label]
+    await application.process_update(admin_update(application, callback=callback))
+    return callback
+
+
+async def test_stage4_lists_open_and_pending_invites_and_cancels_both(
+    telegram_requests, telegram_settings, monkeypatch
+) -> None:
+    monkeypatch.setattr("pam.telegram.membership.time", lambda: 100)
+    store = MembershipStore(telegram_settings.telegram_membership_path)
+    store.initialize()
+    store.create_invite()
+    monkeypatch.setattr("pam.telegram.membership.time", lambda: 100 + 24 * 60 * 60)
+
+    application = bot.build_telegram_application(telegram_settings)
+    async with application:
+        open_payload = await create_invite_via_menu(application, telegram_requests)
+        pending_payload = await create_invite_via_menu(application, telegram_requests)
+        await claim_invite_via_start(application, pending_payload, user_id=8)
+        approval = decision_buttons(telegram_requests)["Approve"]
+        await application.process_update(admin_update(application))
+        await press_admin_button(application, telegram_requests, "Invites")
+        invite_buttons = screen_buttons(telegram_requests)
+        assert "#1 · Open" not in invite_buttons
+        assert "#2 · Open" in invite_buttons
+        assert "#3 · Pending · Telegram user ID 8" in invite_buttons
+        await press_admin_button(application, telegram_requests, "#2 · Open")
+        assert "Expires " in telegram_requests[-1][1]["text"]
+        assert "Approve" not in screen_buttons(telegram_requests)
+        cancel_open = await press_admin_button(
+            application, telegram_requests, "Cancel invite"
+        )
+        assert telegram_requests[-1][1]["text"] == "Invite #2 canceled."
+        await application.process_update(
+            admin_update(application, callback=cancel_open)
+        )
+        assert "no longer available" in telegram_requests[-1][1]["text"]
+        await claim_invite_via_start(application, open_payload, user_id=9)
+        assert "invalid" in telegram_requests[-1][1]["text"]
+
+        await application.process_update(
+            admin_update(application, callback="pam_admin:invites:0")
+        )
+        await press_admin_button(
+            application, telegram_requests, "#3 · Pending · Telegram user ID 8"
+        )
+        assert {"Approve", "Deny", "Cancel invite"} <= screen_buttons(
+            telegram_requests
+        ).keys()
+        await press_admin_button(application, telegram_requests, "Cancel invite")
+        assert telegram_requests[-1][1]["text"] == "Invite #3 canceled."
+
+    restarted = bot.build_telegram_application(telegram_settings)
+    async with restarted:
+        await restarted.process_update(admin_update(restarted, callback=approval))
+        assert "already handled" in telegram_requests[-1][1]["text"]
+        await claim_invite_via_start(restarted, pending_payload, user_id=8)
+        assert "invalid" in telegram_requests[-1][1]["text"]
+        await restarted.process_update(
+            admin_update(restarted, user_id=8, chat_id=8, text="/help")
+        )
+        assert telegram_requests[-1][1]["text"] == ACCESS_DENIED_MESSAGE
+        await restarted.process_update(
+            admin_update(restarted, callback="pam_admin:invites:0")
+        )
+        assert "No results" in telegram_requests[-1][1]["text"]
+
+
+async def test_stage4_can_approve_from_pending_invite_details(
+    telegram_requests, telegram_settings
+) -> None:
+    application = bot.build_telegram_application(telegram_settings)
+    async with application:
+        payload = await create_invite_via_menu(application, telegram_requests)
+        await claim_invite_via_start(application, payload, user_id=8)
+        await application.process_update(
+            admin_update(application, callback="pam_admin:invites:0")
+        )
+        await press_admin_button(
+            application, telegram_requests, "#1 · Pending · Telegram user ID 8"
+        )
+        await press_admin_button(application, telegram_requests, "Approve")
+        assert (
+            telegram_requests[-1][1]["text"]
+            == "Access approved for Telegram user ID 8."
+        )
+        await press_admin_button(application, telegram_requests, "Back to invites")
+        assert "No results" in telegram_requests[-1][1]["text"]
+        await application.process_update(
+            admin_update(application, callback="pam_admin:members:0")
+        )
+        assert "8" in screen_buttons(telegram_requests)
+
+
+async def test_stage4_revokes_immediately_and_rejects_stale_buttons_after_reapproval(
+    telegram_requests, telegram_settings
+) -> None:
+    application = bot.build_telegram_application(telegram_settings)
+    store = MembershipStore(telegram_settings.telegram_membership_path)
+    initial = store.claim_invite(store.create_invite(), 8)
+    extra = store.claim_invite(store.create_invite(), 8)
+    assert initial is not None and extra is not None
+    assert store.decide_invite(initial.invite_id, "approved") == 8
+
+    async with application:
+        await application.process_update(admin_update(application))
+        await press_admin_button(application, telegram_requests, "Members")
+        await press_admin_button(application, telegram_requests, "8")
+        assert (
+            telegram_requests[-1][1]["text"] == "Revoke access for Telegram user ID 8?"
+        )
+        await application.process_update(
+            admin_update(application, user_id=8, chat_id=8, text="/help")
+        )
+        assert telegram_requests[-1][1]["text"] == HELP_MESSAGE
+        await application.process_update(
+            admin_update(application, callback="pam_admin:members:0")
+        )
+        await press_admin_button(application, telegram_requests, "8")
+        confirmation = await press_admin_button(
+            application, telegram_requests, "Revoke access"
+        )
+        assert (
+            telegram_requests[-1][1]["text"] == "Access revoked for Telegram user ID 8."
+        )
+        await application.process_update(
+            admin_update(application, user_id=8, chat_id=8, text="/help")
+        )
+        assert telegram_requests[-1][1]["text"] == ACCESS_DENIED_MESSAGE
+
+    restarted = bot.build_telegram_application(telegram_settings)
+    async with restarted:
+        await restarted.process_update(
+            admin_update(restarted, callback=f"pam_admin:approve:{extra.invite_id}")
+        )
+        assert "already handled" in telegram_requests[-1][1]["text"]
+        await restarted.process_update(admin_update(restarted, callback=confirmation))
+        assert "membership changed" in telegram_requests[-1][1]["text"]
+        await restarted.process_update(
+            admin_update(restarted, user_id=8, chat_id=8, text="/help")
+        )
+        assert telegram_requests[-1][1]["text"] == ACCESS_DENIED_MESSAGE
+        reapply = store.claim_invite(store.create_invite(), 8)
+        assert reapply is not None
+        assert store.decide_invite(reapply.invite_id, "approved") == 8
+        await restarted.process_update(admin_update(restarted, callback=confirmation))
+        assert "membership changed" in telegram_requests[-1][1]["text"]
+        await restarted.process_update(
+            admin_update(restarted, user_id=8, chat_id=8, text="/help")
+        )
+        assert telegram_requests[-1][1]["text"] == HELP_MESSAGE
+
+
+@pytest.mark.parametrize(
+    "callback",
+    [
+        "members:0",
+        "invites:0",
+        "view_invite:1",
+        "cancel_invite:1",
+        "revoke:8:1",
+        "confirm_revoke:8:1",
+    ],
+)
+async def test_stage4_member_cannot_view_or_mutate_admin_state(
+    telegram_requests, telegram_settings, callback
+) -> None:
+    application = bot.build_telegram_application(telegram_settings)
+    store = MembershipStore(telegram_settings.telegram_membership_path)
+    token = store.create_invite()
+    save_membership(telegram_settings.telegram_membership_path, 8, True)
+    async with application:
+        await application.process_update(
+            admin_update(
+                application, user_id=8, chat_id=8, callback=f"pam_admin:{callback}"
+            )
+        )
+    [(endpoint, payload)] = telegram_requests
+    assert endpoint == "answerCallbackQuery"
+    assert payload["text"] == ACCESS_DENIED_MESSAGE
+    assert store.is_active(8)
+    assert store.claim_invite(token, 9) is not None
+
+
+async def test_stage4_lists_paginate_and_exclude_inactive_members(
+    telegram_requests, telegram_settings
+) -> None:
+    application = bot.build_telegram_application(telegram_settings)
+    path = telegram_settings.telegram_membership_path
+    store = MembershipStore(path)
+    for user_id in range(10, 19):
+        save_membership(path, user_id, True)
+        store.create_invite()
+    save_membership(path, 9, False)
+    async with application:
+        for section, first, last in [
+            ("Members", "10", "18"),
+            ("Invites", "#9 · Open", "#1 · Open"),
+        ]:
+            await application.process_update(admin_update(application))
+            await press_admin_button(application, telegram_requests, section)
+            buttons = screen_buttons(telegram_requests)
+            assert first in buttons and last not in buttons and "9" not in buttons
+            await press_admin_button(application, telegram_requests, "Next")
+            buttons = screen_buttons(telegram_requests)
+            assert last in buttons and "Next" not in buttons
+            await press_admin_button(application, telegram_requests, "Previous")
+            assert first in screen_buttons(telegram_requests)
+
+
+async def test_stage4_cancel_and_approval_cannot_both_succeed(tmp_path) -> None:
+    store = MembershipStore(tmp_path / "members.sqlite3")
+    store.initialize()
+    claim = store.claim_invite(store.create_invite(), 8)
+    assert claim is not None
+    canceled, approved = await asyncio.gather(
+        asyncio.to_thread(store.cancel_invite, claim.invite_id),
+        asyncio.to_thread(store.decide_invite, claim.invite_id, "approved"),
+    )
+    assert canceled == (approved is None)
+    assert store.is_active(8) == (approved == 8)
+    assert store.get_invite(claim.invite_id) is None
+
+
+def test_stage4_migrates_existing_memberships_and_invites(tmp_path) -> None:
+    from hashlib import sha256
+
+    path = tmp_path / "members.sqlite3"
+    token = "existing-invite-token"
+    with closing(sqlite3.connect(path)) as database, database:
+        database.executescript(
+            """CREATE TABLE telegram_members (
+                telegram_user_id INTEGER PRIMARY KEY, active INTEGER NOT NULL
+            );
+            CREATE TABLE telegram_invites (
+                id INTEGER PRIMARY KEY AUTOINCREMENT, token_hash BLOB NOT NULL UNIQUE,
+                expires_at INTEGER NOT NULL, applicant_id INTEGER,
+                decision TEXT CHECK (decision IN ('approved', 'denied')),
+                admin_notified INTEGER NOT NULL DEFAULT 0
+            );
+            INSERT INTO telegram_members VALUES (8, 1);"""
+        )
+        database.execute(
+            "INSERT INTO telegram_invites (token_hash, expires_at) VALUES (?, ?)",
+            (sha256(token.encode()).digest(), 4_000_000_000),
+        )
+    store = MembershipStore(path)
+    store.initialize()
+    store.initialize()
+    [member] = store.list_members(0, 8)
+    assert member.user_id == 8 and store.is_active(8)
+    assert store.claim_invite(token, 9) is not None
+    assert store.cancel_invite(1)
+    assert store.revoke_member(member.user_id, member.generation)
+    assert store.list_members(0, 8) == []
+    assert store.list_invites(0, 8) == []

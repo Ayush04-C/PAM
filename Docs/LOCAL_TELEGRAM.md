@@ -45,10 +45,29 @@ a local test.
    that the approval request could not be delivered, they can reopen the same
    link from the account that first claimed it.
 
+## Manage members and invites
+
+- In `/admin` → **Members**, select an active member’s numeric Telegram ID, then
+  tap **Revoke access** to confirm. Their next request is denied, and any pending
+  invites already claimed by that account are canceled.
+- In `/admin` → **Invites**, select an open link or pending request to see its
+  expiration time in UTC. Tap **Cancel invite** to invalidate it immediately.
+  Pending requests also have **Approve** and **Deny** buttons in this view.
+- Use **Next** and **Previous** to browse longer lists. An aborted or repeated
+  action leaves the current membership or invite state intact.
+
+The bot upgrades existing membership databases at startup and retains their
+records. Only the configured admin can view or use these screens from their own
+private bot chat.
+
 ## Run the local Telegram tests
 
 ```powershell
 .\.venv\Scripts\python.exe -m pytest -q pam/tests/test_telegram.py
 ```
 
-Tests cover invites, approvals, and denials with simulated updates.
+The tests use temporary SQLite databases and simulated Telegram updates. They
+cover membership, invite expiry and cancellation, concurrent claims and decisions,
+revocation and stale buttons, database upgrades, notification retry, and
+unauthorized admin actions. Test traffic uses no live Telegram or AI calls and
+needs no second account.

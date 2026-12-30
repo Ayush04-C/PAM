@@ -4,6 +4,7 @@ import asyncio
 import logging
 import re
 import sqlite3
+from datetime import UTC, datetime
 from typing import Literal
 
 from telegram import (
@@ -19,7 +20,7 @@ from telegram.ext import ContextTypes
 from telegram.helpers import create_deep_linked_url
 
 from pam.telegram.adapter import ACCESS_DENIED_MESSAGE, private_user_id
-from pam.telegram.membership import MembershipStore
+from pam.telegram.membership import InviteSummary, MembershipStore
 
 logger = logging.getLogger("pam.telegram.admin")
 ADMIN_CALLBACK_PATTERN = r"^pam_admin:"
@@ -29,6 +30,12 @@ _INVITE = "pam_admin:invite"
 _INVITE_PREFIX = "invite_"
 _INVITE_TOKEN = re.compile(r"[A-Za-z0-9_-]{32}")
 _DECISION = re.compile(r"pam_admin:(approve|deny):([1-9][0-9]{0,17})")
+_LIST_PAGE = re.compile(r"pam_admin:(members|invites):([0-9]{1,6})")
+_INVITE_ACTION = re.compile(r"pam_admin:(view_invite|cancel_invite):([1-9][0-9]{0,17})")
+_MEMBER_ACTION = re.compile(
+    r"pam_admin:(revoke|confirm_revoke):([1-9][0-9]{0,17}):([1-9][0-9]{0,17})"
+)
+_PAGE_SIZE = 8
 _INVITE_UNAVAILABLE = "This invite is invalid, expired, or already used."
 _STORAGE_UNAVAILABLE = "Access storage is unavailable. Try again shortly."
 _SCREENS = {
@@ -38,6 +45,14 @@ _SCREENS = {
             [
                 [InlineKeyboardButton("Access policy", callback_data=_ACCESS)],
                 [InlineKeyboardButton("Create invite", callback_data=_INVITE)],
+                [
+                    InlineKeyboardButton(
+                        "Members", callback_data="pam_admin:members:0"
+                    ),
+                    InlineKeyboardButton(
+                        "Invites", callback_data="pam_admin:invites:0"
+                    ),
+                ],
             ]
         ),
     ),
@@ -88,6 +103,8 @@ class TelegramAdmin:
                     query, context, int(decision[2]), approve=decision[1] == "approve"
                 )
                 return
+            if await self._manage_access(query, data):
+                return
         except sqlite3.Error:
             logger.warning("Telegram access storage operation failed")
             await query.answer(_STORAGE_UNAVAILABLE, show_alert=True)
@@ -99,6 +116,159 @@ class TelegramAdmin:
         await query.answer()
         text, keyboard = screen
         await query.edit_message_text(text, reply_markup=keyboard)
+
+    async def _manage_access(self, query: CallbackQuery, data: str) -> bool:
+        if page := _LIST_PAGE.fullmatch(data):
+            await self._show_list(query, page[1], int(page[2]))
+            return True
+        if invite := _INVITE_ACTION.fullmatch(data):
+            invite_id = int(invite[2])
+            if invite[1] == "view_invite":
+                await self._show_invite(query, invite_id)
+            else:
+                await self._cancel_invite(query, invite_id)
+            return True
+        if member := _MEMBER_ACTION.fullmatch(data):
+            await self._revoke_member(
+                query,
+                int(member[2]),
+                int(member[3]),
+                confirmed=member[1] == "confirm_revoke",
+            )
+            return True
+        return False
+
+    async def _show_list(self, query: CallbackQuery, section: str, page: int) -> None:
+        offset = page * _PAGE_SIZE
+        if section == "members":
+            members = await asyncio.to_thread(
+                self._membership.list_members, offset, _PAGE_SIZE + 1
+            )
+            total_on_page = len(members)
+            rows = [
+                [
+                    InlineKeyboardButton(
+                        str(member.user_id),
+                        callback_data=f"pam_admin:revoke:{member.user_id}:{member.generation}",
+                    )
+                ]
+                for member in members[:_PAGE_SIZE]
+            ]
+            text = "Active members\n\nSelect a Telegram user ID to review revocation."
+        else:
+            invites = await asyncio.to_thread(
+                self._membership.list_invites, offset, _PAGE_SIZE + 1
+            )
+            total_on_page = len(invites)
+            rows = [
+                [
+                    InlineKeyboardButton(
+                        f"#{invite.invite_id} · {_invite_label(invite)}",
+                        callback_data=f"pam_admin:view_invite:{invite.invite_id}",
+                    )
+                ]
+                for invite in invites[:_PAGE_SIZE]
+            ]
+            text = "Open invites and pending requests"
+        if not rows:
+            text = f"{text.splitlines()[0]}\n\nNo results on this page."
+        navigation = []
+        if page > 0:
+            navigation.append(
+                InlineKeyboardButton(
+                    "Previous", callback_data=f"pam_admin:{section}:{page - 1}"
+                )
+            )
+        if total_on_page > _PAGE_SIZE:
+            navigation.append(
+                InlineKeyboardButton(
+                    "Next", callback_data=f"pam_admin:{section}:{page + 1}"
+                )
+            )
+        if navigation:
+            rows.append(navigation)
+        rows.append([InlineKeyboardButton("Back", callback_data=_HOME)])
+        await _edit_screen(query, text, rows)
+
+    async def _show_invite(self, query: CallbackQuery, invite_id: int) -> None:
+        invite = await asyncio.to_thread(self._membership.get_invite, invite_id)
+        if invite is None:
+            await query.answer("This invite is no longer available.", show_alert=True)
+            return
+        expires = datetime.fromtimestamp(invite.expires_at, UTC).strftime(
+            "%Y-%m-%d %H:%M UTC"
+        )
+        rows = []
+        if invite.applicant_id is not None:
+            rows.append(_decision_buttons(invite_id))
+        rows.extend(
+            [
+                [
+                    InlineKeyboardButton(
+                        "Cancel invite",
+                        callback_data=f"pam_admin:cancel_invite:{invite_id}",
+                    )
+                ],
+                [
+                    InlineKeyboardButton(
+                        "Back to invites", callback_data="pam_admin:invites:0"
+                    )
+                ],
+            ]
+        )
+        await _edit_screen(
+            query,
+            f"Invite #{invite_id}\n{_invite_label(invite)}\nExpires {expires}",
+            rows,
+        )
+
+    async def _cancel_invite(self, query: CallbackQuery, invite_id: int) -> None:
+        if not await asyncio.to_thread(self._membership.cancel_invite, invite_id):
+            await query.answer("This invite is no longer available.", show_alert=True)
+            return
+        await _edit_screen(
+            query,
+            f"Invite #{invite_id} canceled.",
+            [
+                [
+                    InlineKeyboardButton(
+                        "Back to invites", callback_data="pam_admin:invites:0"
+                    )
+                ]
+            ],
+        )
+
+    async def _revoke_member(
+        self, query: CallbackQuery, user_id: int, generation: int, *, confirmed: bool
+    ) -> None:
+        back = [
+            InlineKeyboardButton("Back to members", callback_data="pam_admin:members:0")
+        ]
+        if not confirmed:
+            await _edit_screen(
+                query,
+                f"Revoke access for Telegram user ID {user_id}?",
+                [
+                    [
+                        InlineKeyboardButton(
+                            "Revoke access",
+                            callback_data=f"pam_admin:confirm_revoke:{user_id}:{generation}",
+                        )
+                    ],
+                    back,
+                ],
+            )
+            return
+        if not await asyncio.to_thread(
+            self._membership.revoke_member, user_id, generation
+        ):
+            await query.answer(
+                "This membership changed. Open Members to refresh.", show_alert=True
+            )
+            return
+        await _edit_screen(
+            query, f"Access revoked for Telegram user ID {user_id}.", [back]
+        )
 
     async def _create_invite(
         self, query: CallbackQuery, context: ContextTypes.DEFAULT_TYPE
@@ -198,8 +368,23 @@ class TelegramAdmin:
         except TelegramError:
             logger.warning("Telegram invite decision notification failed")
         await query.edit_message_text(
-            f"Access {decision} for Telegram user ID {applicant_id}."
+            f"Access {decision} for Telegram user ID {applicant_id}.",
+            reply_markup=InlineKeyboardMarkup(
+                [
+                    [
+                        InlineKeyboardButton(
+                            "Back to invites", callback_data="pam_admin:invites:0"
+                        )
+                    ]
+                ]
+            ),
         )
+
+
+def _invite_label(invite: InviteSummary) -> str:
+    if invite.applicant_id is None:
+        return "Open"
+    return f"Pending · Telegram user ID {invite.applicant_id}"
 
 
 def _decision_buttons(invite_id: int) -> list[InlineKeyboardButton]:
@@ -207,3 +392,10 @@ def _decision_buttons(invite_id: int) -> list[InlineKeyboardButton]:
         InlineKeyboardButton("Approve", callback_data=f"pam_admin:approve:{invite_id}"),
         InlineKeyboardButton("Deny", callback_data=f"pam_admin:deny:{invite_id}"),
     ]
+
+
+async def _edit_screen(
+    query: CallbackQuery, text: str, rows: list[list[InlineKeyboardButton]]
+) -> None:
+    await query.answer()
+    await query.edit_message_text(text, reply_markup=InlineKeyboardMarkup(rows))
